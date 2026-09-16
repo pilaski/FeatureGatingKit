@@ -147,4 +147,180 @@ final class FeatureGateTests: XCTestCase {
         XCTAssertTrue(problems.contains { $0.contains("\"orphan\" has no matching key case") })
         XCTAssertTrue(problems.contains { $0.contains("depends on unknown \"ghost\"") })
     }
+
+    // MARK: - Categories and audiences
+
+    private enum TestCategory: String, FeatureCategoryKey, CaseIterable {
+        case core
+        case experimental
+        case professional
+    }
+
+    /// `root` is core, `child` is core *and* experimental, `grandchild` is
+    /// professional, and `standalone` carries no category at all — so one catalogue
+    /// covers a plain feature, a multiply-tagged one and an untagged one.
+    private func makeCategorizedCatalog() -> [Feature] {
+        [
+            Feature(name: "root", description: "Root", implementationDate: Date(),
+                    categories: [TestCategory.core], defaultValue: true),
+            Feature(name: "child", description: "Child", implementationDate: Date(),
+                    dependency: "root",
+                    categories: [TestCategory.core, TestCategory.experimental],
+                    defaultValue: true),
+            Feature(name: "grandchild", description: "Grandchild", implementationDate: Date(),
+                    dependency: "child", categories: [TestCategory.professional],
+                    defaultValue: true),
+            Feature(name: "standalone", description: "Standalone", implementationDate: Date(),
+                    defaultValue: true),
+        ]
+    }
+
+    private func makeCategorizedGate(_ audience: FeatureAudience) -> FeatureGate {
+        FeatureGate(features: makeCategorizedCatalog(),
+                    storage: InMemoryFeatureStorage(),
+                    audience: audience)
+    }
+
+    func testFeatureHasNoCategoriesUnlessDeclared() {
+        let gate = makeGate()
+        XCTAssertEqual(gate.feature(named: "root")?.categories.isEmpty, true)
+        XCTAssertEqual(gate.categories, [])
+    }
+
+    func testUnrestrictedAudienceLeavesEverythingAdjustable() {
+        let gate = makeCategorizedGate(.unrestricted)
+        for feature in gate.features {
+            XCTAssertEqual(gate.access(feature.name), .adjustable, feature.name)
+        }
+        XCTAssertEqual(gate.visibleFeatures.count, 4)
+    }
+
+    func testHiddenCategoryRemovesTheCapabilityNotJustTheSwitch() {
+        let gate = makeCategorizedGate(FeatureAudience([TestCategory.professional: .hidden]))
+        XCTAssertEqual(gate.access("grandchild"), .hidden)
+        XCTAssertFalse(gate.isEnabled("grandchild"))
+        XCTAssertFalse(gate.visibleFeatures.contains { $0.name == "grandchild" })
+        XCTAssertThrowsError(try gate.isFeatureEnabled("grandchild")) { error in
+            XCTAssertEqual(error as? FeatureError, .withheld(name: "grandchild"))
+        }
+    }
+
+    func testWithheldAncestorWithholdsItsDescendants() {
+        // `child` is experimental; `grandchild` depends on it and is not.
+        let gate = makeCategorizedGate(FeatureAudience([TestCategory.experimental: .hidden]))
+        XCTAssertFalse(gate.isEnabled("grandchild"))
+        XCTAssertThrowsError(try gate.isFeatureEnabled("grandchild")) { error in
+            XCTAssertEqual(error as? FeatureError, .withheld(name: "child"))
+        }
+    }
+
+    func testMostRestrictiveCategoryWins() {
+        // `child` is in core (adjustable) and experimental (hidden).
+        let gate = makeCategorizedGate(
+            FeatureAudience([TestCategory.core: .adjustable, TestCategory.experimental: .hidden]))
+        XCTAssertEqual(gate.access("child"), .hidden)
+        XCTAssertEqual(gate.access("root"), .adjustable)
+    }
+
+    func testReadOnlyCategoryRefusesWrites() {
+        let gate = makeCategorizedGate(FeatureAudience([TestCategory.professional: .readOnly]))
+        XCTAssertEqual(gate.access("grandchild"), .readOnly)
+        XCTAssertTrue(gate.visibleFeatures.contains { $0.name == "grandchild" })
+
+        gate.setFeature("grandchild", enabled: false)
+        XCTAssertTrue(gate.isEnabled("grandchild"))
+        gate.toggleFeature("grandchild")
+        XCTAssertTrue(gate.isEnabled("grandchild"))
+    }
+
+    func testUncategorizedFeatureFollowsTheUnlistedAccess() {
+        let open = makeCategorizedGate(FeatureAudience([TestCategory.core: .hidden]))
+        XCTAssertEqual(open.access("standalone"), .adjustable)
+
+        let closed = makeCategorizedGate(
+            FeatureAudience(categoryAccess: [:], unlistedAccess: .hidden))
+        XCTAssertEqual(closed.access("standalone"), .hidden)
+    }
+
+    func testOnlyGrantsNamedCategoriesAndHidesTheRest() {
+        let gate = makeCategorizedGate(.only([TestCategory.core.rawValue]))
+        XCTAssertEqual(gate.access("root"), .adjustable)
+        // `child` is core *and* experimental, and experimental is not on the list.
+        XCTAssertEqual(gate.access("child"), .hidden)
+        XCTAssertEqual(gate.access("grandchild"), .hidden)
+        // An untagged feature is named by no category, so it falls to the hidden default.
+        XCTAssertEqual(gate.access("standalone"), .hidden)
+    }
+
+    func testHidingWithholdsOnlyTheNamedCategories() {
+        let gate = makeCategorizedGate(.hiding([TestCategory.experimental.rawValue]))
+        XCTAssertEqual(gate.access("child"), .hidden)
+        XCTAssertEqual(gate.access("root"), .adjustable)
+        XCTAssertEqual(gate.access("standalone"), .adjustable)
+    }
+
+    func testChangingTheAudienceChangesWhatIsOnOffer() {
+        let gate = makeCategorizedGate(.unrestricted)
+        XCTAssertTrue(gate.isEnabled("grandchild"))
+        gate.audience = FeatureAudience([TestCategory.professional: .hidden])
+        XCTAssertFalse(gate.isEnabled("grandchild"))
+        gate.audience = .unrestricted
+        XCTAssertTrue(gate.isEnabled("grandchild"))
+    }
+
+    func testResetLeavesFeaturesTheUserMayNotAdjust() {
+        let gate = makeCategorizedGate(FeatureAudience([TestCategory.professional: .readOnly]))
+        // `standalone` defaults on and is the user's; move it, then reset.
+        gate.setFeature("standalone", enabled: false)
+        XCTAssertFalse(gate.isEnabled("standalone"))
+
+        gate.resetToDefaults()
+        XCTAssertTrue(gate.isEnabled("standalone"))
+        XCTAssertTrue(gate.isEnabled("grandchild"))
+    }
+
+    func testCategoriesAreListedSortedAndQueryable() {
+        let gate = makeCategorizedGate(.unrestricted)
+        XCTAssertEqual(gate.categories, ["core", "experimental", "professional"])
+        XCTAssertEqual(gate.features(inCategory: TestCategory.core).map(\.name), ["root", "child"])
+        XCTAssertEqual(gate.features(inCategory: "professional").map(\.name), ["grandchild"])
+        XCTAssertTrue(gate.feature(named: "child")?.isIn(TestCategory.experimental) == true)
+        XCTAssertFalse(gate.feature(named: "root")?.isIn(TestCategory.experimental) == true)
+    }
+
+    func testValidateCategoriesReportsUnknownNames() {
+        XCTAssertEqual(
+            FeatureGate.validateCategories(makeCategorizedCatalog(), against: TestCategory.self), [])
+
+        var catalog = makeCategorizedCatalog()
+        catalog.append(Feature(name: "typo", description: "Typo", implementationDate: Date(),
+                               categories: ["experimentl"], defaultValue: false))
+        let problems = FeatureGate.validateCategories(catalog, against: TestCategory.self)
+        XCTAssertEqual(problems, ["Feature \"typo\" is in unknown category \"experimentl\""])
+    }
+
+    func testFeatureDecodesWithoutACategoriesKey() throws {
+        // A catalogue encoded before categories existed. Absent must mean none rather
+        // than a decoding failure.
+        let json = Data(("{\"name\":\"old\",\"description\":\"Old\","
+                         + "\"implementationDate\":0,\"defaultValue\":true}").utf8)
+        let decoded = try JSONDecoder().decode(Feature.self, from: json)
+        XCTAssertEqual(decoded.categories, [])
+        XCTAssertTrue(decoded.isEnabled)
+        XCTAssertNil(decoded.dependency)
+    }
+
+    func testFeatureRoundTripsItsCategories() throws {
+        // A whole-second date, so the comparison is about the categories rather than
+        // about how many digits of a `Date()` survive a JSON Double.
+        let original = Feature(name: "child", description: "Child",
+                               implementationDate: Feature.date("2025-01-01"),
+                               dependency: "root",
+                               categories: [TestCategory.core, TestCategory.experimental],
+                               defaultValue: true)
+        let data = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(Feature.self, from: data)
+        XCTAssertEqual(decoded, original)
+        XCTAssertEqual(decoded.categories, ["core", "experimental"])
+    }
 }

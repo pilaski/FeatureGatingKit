@@ -17,6 +17,12 @@ public enum FeatureError: Error, LocalizedError, Equatable, Sendable {
     /// The dependency chain starting at this feature contains a cycle.
     case circularDependency(name: String)
 
+    /// The feature, or one it depends on, is in a category this audience does not get.
+    ///
+    /// Distinct from ``disabled(name:)`` on purpose: switched off is a choice somebody
+    /// made and can unmake, withheld is not on offer at all. See ``FeatureAccess/hidden``.
+    case withheld(name: String)
+
     /// The current licence or entitlement does not permit this feature.
     ///
     /// - Note: Reserved. `FeatureGate` never throws this itself; it exists so hosts that
@@ -31,6 +37,8 @@ public enum FeatureError: Error, LocalizedError, Equatable, Sendable {
             return "Feature \"\(name)\" does not exist"
         case .circularDependency(let name):
             return "Feature \"\(name)\" has a circular dependency chain"
+        case .withheld(let name):
+            return "Feature \"\(name)\" is not available to this audience"
         case .licenseInvalid(let name):
             return "License does not permit feature \"\(name)\""
         }

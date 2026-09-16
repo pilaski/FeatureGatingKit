@@ -29,6 +29,17 @@ public final class FeatureGate: ObservableObject {
     /// Name-keyed view of ``features`` for O(1) lookup.
     private var index: [String: Feature]
 
+    /// What the current user — or group of users — may do with each category.
+    ///
+    /// Consulted before a switch is shown, before one is allowed to move, and before a
+    /// feature is reported as enabled. Assigning a new one republishes, so a management
+    /// UI follows a licence or a login changing underneath it.
+    ///
+    /// Not persisted: who is asking is the host's to establish on every launch, from a
+    /// licence, a sign-in or a build configuration. Only the enabled/disabled map is
+    /// stored, exactly as before. See ``FeatureAudience``.
+    @Published public var audience: FeatureAudience
+
     private let storage: FeatureStorage
 
     // MARK: - Init
@@ -42,9 +53,15 @@ public final class FeatureGate: ObservableObject {
     ///   - features: The host's feature declarations.
     ///   - storage: Where enabled-state is persisted. Defaults to `UserDefaults` under
     ///     the key `"feature_flags"`.
-    public init(features: [Feature], storage: FeatureStorage = UserDefaultsFeatureStorage()) {
+    ///   - audience: What this user may see and change, per category. Defaults to
+    ///     ``FeatureAudience/unrestricted``, which is the behaviour of a gate with no
+    ///     categories at all.
+    public init(features: [Feature],
+                storage: FeatureStorage = UserDefaultsFeatureStorage(),
+                audience: FeatureAudience = .unrestricted) {
         self.catalog = features
         self.storage = storage
+        self.audience = audience
         let resolved = Self.apply(states: storage.load(), to: features)
         self.features = resolved
         self.index = Dictionary(uniqueKeysWithValues: resolved.map { ($0.name, $0) })
@@ -57,9 +74,11 @@ public final class FeatureGate: ObservableObject {
     /// - Parameter name: The feature's name.
     /// - Returns: `true` when the feature and every ancestor it depends on are enabled.
     /// - Throws: ``FeatureError/doesNotExist(name:)`` when `name` — or a name in its
-    ///   dependency chain — is not registered; ``FeatureError/disabled(name:)`` when the
-    ///   feature or an ancestor is switched off; ``FeatureError/circularDependency(name:)``
-    ///   when the chain loops back on itself.
+    ///   dependency chain — is not registered; ``FeatureError/withheld(name:)`` when the
+    ///   feature or an ancestor is in a category this ``audience`` does not get;
+    ///   ``FeatureError/disabled(name:)`` when the feature or an ancestor is switched
+    ///   off; ``FeatureError/circularDependency(name:)`` when the chain loops back on
+    ///   itself.
     public func isFeatureEnabled(_ name: String) throws -> Bool {
         var visited: Set<String> = []
         var current = name
@@ -70,6 +89,14 @@ public final class FeatureGate: ObservableObject {
             }
             guard let feature = index[current] else {
                 throw FeatureError.doesNotExist(name: current)
+            }
+            // Before the switch, not after: a category this audience does not get is a
+            // stronger statement than a switch that happens to be off, and it is the
+            // one worth reporting. Inside the loop, so a feature whose *parent* is
+            // withheld is withheld too — the chain is only as available as its weakest
+            // link, exactly as it is only as enabled as its weakest link.
+            guard audience.access(for: feature.categories) != .hidden else {
+                throw FeatureError.withheld(name: current)
             }
             guard feature.isEnabled else {
                 throw FeatureError.disabled(name: current)
@@ -114,16 +141,76 @@ public final class FeatureGate: ObservableObject {
         index[name]
     }
 
+    // MARK: - Categories
+
+    /// What this audience may do with one feature.
+    ///
+    /// Category rulings only. It deliberately says nothing about the dependency chain:
+    /// a child of a switched-off parent is still `.adjustable` — it is the user's to
+    /// move, it just will not do anything until the parent is on, which is what the
+    /// management UI already explains in the row. Use ``isEnabled(_:)-9lqfm`` for
+    /// "is this capability actually available".
+    ///
+    /// - Parameter name: The feature's name.
+    /// - Returns: The access its categories resolve to; `.hidden` for an unknown name.
+    public func access(_ name: String) -> FeatureAccess {
+        guard let feature = index[name] else { return .hidden }
+        return audience.access(for: feature.categories)
+    }
+
+    /// Type-safe variant of ``access(_:)-1tqvz``.
+    /// - Parameter key: A ``FeatureKey`` whose `rawValue` is the feature's name.
+    public func access<Key: FeatureKey>(_ key: Key) -> FeatureAccess {
+        access(key.rawValue)
+    }
+
+    /// Every feature this audience may see, in catalogue order.
+    ///
+    /// What a management UI should list. The hidden ones are not merely switched off —
+    /// they are not on offer, and a row explaining why would be a row about something
+    /// the reader cannot have.
+    public var visibleFeatures: [Feature] {
+        self.features.filter { audience.access(for: $0.categories) != .hidden }
+    }
+
+    /// Every category named anywhere in the catalogue, sorted.
+    ///
+    /// Sorted rather than in declaration order because a `Set` has none — a feature's
+    /// categories are unordered by construction, so any order across features would be
+    /// half arbitrary anyway. Alphabetical at least never changes when a feature moves.
+    public var categories: [String] {
+        Array(Set(self.features.flatMap(\.categories))).sorted()
+    }
+
+    /// The features carrying a category, in catalogue order.
+    /// - Parameter category: A category name.
+    public func features(inCategory category: String) -> [Feature] {
+        // `self.` because the property and this method share a base name, and a
+        // bare `features` here is one more thing for the type checker to rule on.
+        self.features.filter { $0.categories.contains(category) }
+    }
+
+    /// Type-safe variant of ``features(inCategory:)-6n3ys``.
+    /// - Parameter category: A ``FeatureCategoryKey`` case.
+    public func features<Category: FeatureCategoryKey>(inCategory category: Category) -> [Feature] {
+        features(inCategory: category.rawValue)
+    }
+
     // MARK: - Mutation
 
     /// Sets a feature's enabled state and persists the change.
     ///
-    /// Unknown names are ignored.
+    /// Unknown names are ignored, and so are features this audience may not adjust —
+    /// which is what makes ``FeatureAccess/readOnly`` and ``FeatureAccess/hidden``
+    /// enforceable rather than a suggestion the UI happens to honour. Ignored rather
+    /// than trapped or thrown: a refused write is the answer to "may I", and every
+    /// caller here already treats an unknown name the same way.
     ///
     /// - Parameters:
     ///   - name: The feature's name.
     ///   - enabled: The new state.
     public func setFeature(_ name: String, enabled: Bool) {
+        guard access(name) == .adjustable else { return }
         guard let position = features.firstIndex(where: { $0.name == name }) else { return }
         guard features[position].isEnabled != enabled else { return }
         features[position].isEnabled = enabled
@@ -152,11 +239,29 @@ public final class FeatureGate: ObservableObject {
         toggleFeature(key.rawValue)
     }
 
-    /// Restores every feature to its declared `defaultValue` and clears persisted state.
+    /// Restores every feature this audience may adjust to its declared `defaultValue`.
+    ///
+    /// Only those: a reset is the user undoing their own choices, and a feature they
+    /// were never allowed to move is not one of them. With the default unrestricted
+    /// audience that is every feature, and the stored map is cleared outright as it
+    /// always was.
     public func resetToDefaults() {
-        features = catalog
-        index = Dictionary(uniqueKeysWithValues: catalog.map { ($0.name, $0) })
-        storage.clear()
+        let untouchable = self.features.filter { audience.access(for: $0.categories) != .adjustable }
+        guard !untouchable.isEmpty else {
+            features = catalog
+            index = Dictionary(uniqueKeysWithValues: catalog.map { ($0.name, $0) })
+            storage.clear()
+            return
+        }
+        let keep = Dictionary(uniqueKeysWithValues: untouchable.map { ($0.name, $0.isEnabled) })
+        features = catalog.map { declared in
+            guard let held = keep[declared.name] else { return declared }
+            var copy = declared
+            copy.isEnabled = held
+            return copy
+        }
+        index = Dictionary(uniqueKeysWithValues: features.map { ($0.name, $0) })
+        persist()
     }
 
     // MARK: - Validation
@@ -192,6 +297,35 @@ public final class FeatureGate: ObservableObject {
         for feature in catalog {
             if let dependency = feature.dependency, !catalogNames.contains(dependency) {
                 problems.append("Feature \"\(feature.name)\" depends on unknown \"\(dependency)\"")
+            }
+        }
+        return problems
+    }
+
+    /// Checks that every category a catalogue names has a case in a
+    /// ``FeatureCategoryKey`` enum.
+    ///
+    /// The companion to ``validateCatalog(_:against:)``, for the same reason: a
+    /// mistyped category is not an error anywhere — it is simply a label no audience
+    /// ever rules on, so the feature quietly keeps the unlisted access and nobody finds
+    /// out until someone asks why the experimental flag is on in production.
+    ///
+    /// Only that direction. A case with no features yet is a category waiting for its
+    /// first one, which is how a catalogue grows and not something to fail a test over.
+    ///
+    /// - Parameters:
+    ///   - catalog: The feature declarations to check.
+    ///   - categoryType: The `CaseIterable` category enum to check against.
+    /// - Returns: Human-readable problem descriptions. Empty means every category is known.
+    public static func validateCategories<Category>(
+        _ catalog: [Feature],
+        against categoryType: Category.Type
+    ) -> [String] where Category: FeatureCategoryKey & CaseIterable {
+        let known = Set(Category.allCases.map(\.rawValue))
+        var problems: [String] = []
+        for feature in catalog.sorted(by: { $0.name < $1.name }) {
+            for unknown in feature.categories.subtracting(known).sorted() {
+                problems.append("Feature \"\(feature.name)\" is in unknown category \"\(unknown)\"")
             }
         }
         return problems
